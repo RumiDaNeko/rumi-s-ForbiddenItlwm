@@ -2750,6 +2750,7 @@ bool ItlLLWInterface::deliverDataFrame(const ItlAWDL::DataFrameView &view)
     ItlSkywalkPacketView *packet = nullptr;
     if (pool->allocatePacket(1, &packet, 1) != kIOReturnSuccess || !packet) {
         ++rxAllocFail;
+        setProperty("ItlwmLLWRxAllocFail", rxAllocFail, 32);
         return false;
     }
     const size_t wanted = 14 + view.ip.length;
@@ -2774,6 +2775,7 @@ bool ItlLLWInterface::deliverDataFrame(const ItlAWDL::DataFrameView &view)
                 return true;
             }
             ++rxQueueFail;
+            setProperty("ItlwmLLWRxQueueFail", rxQueueFail, 32);
             setProperty("ItlwmLLWRxLastError", delivered, 32);
         }
         bzero(bytes, wanted);
@@ -2809,7 +2811,7 @@ UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 c
 bool ItlLLWInterface::serviceTransmit()
 {
     if (transmitDoneCount && addedQueues > 1 && packetQueues[1]) {
-        const unsigned count = min(transmitDoneCount, 32U);
+        const unsigned count = min(transmitDoneCount, 64U);
         if (itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone), count, 0) == kIOReturnSuccess) {
             transmitDoneCount -= count;
             memmove(transmitDone, transmitDone + count, transmitDoneCount * sizeof(transmitDone[0]));
@@ -2824,7 +2826,7 @@ void ItlLLWInterface::drainTransmitDone()
         return;
     if (addedQueues > 1 && packetQueues[1]) {
         while (transmitDoneCount) {
-            const unsigned count = min(transmitDoneCount, 32U);
+            const unsigned count = min(transmitDoneCount, 64U);
             if (itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone), count, 0) != kIOReturnSuccess)
                 break;
             transmitDoneCount -= count;
@@ -2929,7 +2931,7 @@ IOReturn ItlLLWInterface::initializeNetwork(IO80211Controller *controller,
         512, 512, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
     };
     const IOSkywalkPacketBufferPool::PoolOptions rxOptions = {
-        256, 256, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
+        512, 512, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
     };
 #if __IO80211_TARGET == __MAC_15_2 || __IO80211_TARGET == __MAC_14_4
     UInt32 poolType = 1;
@@ -2946,10 +2948,10 @@ IOReturn ItlLLWInterface::initializeNetwork(IO80211Controller *controller,
     if (!txPool || !rxPool)
         return fail(kIOReturnNoMemory);
 
-    packetQueues[0] = itlMakeTxSubmission(txPool, 64, 0, this, handleTransmitSubmission, nullptr, 0);
-    packetQueues[1] = itlMakeTxCompletion(txPool, 64, 0, this, nullptr, nullptr, 0);
-    packetQueues[2] = itlMakeRxSubmission(rxPool, 64, 1, 0, this, handleReceiveSupply, nullptr, 0);
-    packetQueues[3] = itlMakeRxCompletion(rxPool, 64, 0, this, nullptr, nullptr, 0);
+    packetQueues[0] = itlMakeTxSubmission(txPool, 128, 0, this, handleTransmitSubmission, nullptr, 0);
+    packetQueues[1] = itlMakeTxCompletion(txPool, 128, 0, this, nullptr, nullptr, 0);
+    packetQueues[2] = itlMakeRxSubmission(rxPool, 128, 1, 0, this, handleReceiveSupply, nullptr, 0);
+    packetQueues[3] = itlMakeRxCompletion(rxPool, 128, 0, this, nullptr, nullptr, 0);
     for (auto queue : packetQueues)
         if (!queue)
             return fail(kIOReturnNoMemory);
