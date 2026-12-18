@@ -5669,21 +5669,23 @@ void AirportItlwm::setPowerStateOff()
 }
 
 #ifdef AIRPORT_WCL
-// Only restore after a clamshell sleep when the lid is actually back open. A
-// maintenance wake with the lid shut (or missing PM information) stays on the normal path.
+// Restore radio early during setPowerStateOn whenever the lid is open
+// (covers both clamshell open-lid wake and Deep Idle / Software / Idle sleep
+// wakes so Wi-Fi & AWDL are ready before the lock screen runs Auto Unlock).
+// A maintenance wake with the lid shut stays on the normal path.
 static bool wokeFromClamshell()
 {
     auto *root = IOService::getPMRootDomain();
     if (!root) return false;
-    auto *reason = root->copyProperty(kRootDomainSleepReasonKey);
-    auto *text = OSDynamicCast(OSString, reason);
-    bool clamshell = text && text->isEqualTo(kIOPMClamshellSleepKey);
-    if (reason) reason->release();
-    if (!clamshell) return false;
     auto *lid = root->copyProperty(kAppleClamshellStateKey);
-    bool open = lid == kOSBooleanFalse;
+    bool closed = lid == kOSBooleanTrue;
     if (lid) lid->release();
-    return open;
+    if (closed) return false;
+    auto *wakeType = root->copyProperty("Wake Type");
+    auto *wtStr = OSDynamicCast(OSString, wakeType);
+    bool isMaintenance = wtStr && (wtStr->isEqualTo("Maintenance") || wtStr->isEqualTo("DarkWake"));
+    if (wakeType) wakeType->release();
+    return !isMaintenance;
 }
 
 void AirportItlwm::lidWakeAvailability(bool ready)
