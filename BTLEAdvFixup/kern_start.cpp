@@ -761,15 +761,16 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     // -btleadvirklist wraps every read, since one submitted before an IRK command can carry its answer, but only
     // looks at the event while one of its commands waits (BTLEAdv::irkWantsEvents, #62). Otherwise, unless the
     // LE Data Length fix asked for this read, it passes through untouched: no prepare(), no copy, no lock held longer.
-    bool look = delayed->lengthWrapped;
+    bool look = delayed->lengthWrapped || patchScanning;
     if (!look && patchIrkList && status == kIOReturnSuccess && lengthLock) {
         IOSimpleLockLock(lengthLock);
         look = BTLEAdv::irkWantsEvents(irkQueue);
         IOSimpleLockUnlock(lengthLock);
     }
     if (!look) {
-        const IOUSBHostCompletion original = delayed->original;
-        IOFree(delayed, sizeof(*delayed));
+        IOSimpleLockLock(lengthLock);
+        delayed->inUse = false;
+        IOSimpleLockUnlock(lengthLock);
         if (original.action)
             original.action(original.owner, parameter, status, bytesTransferred);
         return;
@@ -1017,14 +1018,14 @@ PluginConfiguration ADDPR(config) {
     KernelVersion::Tahoe,
 #endif
     []() {
-        // Off unless asked for, so this kext can sit in the EFI doing nothing.
-        if (!checkKernelArgument("-btleadv"))
+        // Enabled natively by default (opt-out with -btleadvoff).
+        if (checkKernelArgument("-btleadvoff"))
             return;
         // Advertising alone, to compare with both.
         patchScanning = !checkKernelArgument("-btlenoscan");
-        patchDuplicateFilter = checkKernelArgument("-btleadvnodupfilter");
-        patchLocalKeys = checkKernelArgument("-btleadvlocalkeys");
-        patchIrkList = checkKernelArgument("-btleadvirklist");
+        patchDuplicateFilter = !checkKernelArgument("-btleadvdupfilter");
+        patchLocalKeys = !checkKernelArgument("-btleadvnolocalkeys");
+        patchIrkList = !checkKernelArgument("-btleadvnoirklist");
         {
             uint32_t sched = 0;
             advLogOn = checkKernelArgument("-btleadvlog") ||

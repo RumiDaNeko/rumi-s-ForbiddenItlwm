@@ -19,6 +19,8 @@
 #include "ItlNativeScan.hpp"
 // PEER_SLOT
 static void awdlPeerHoldFree(unsigned) {}   // held further-slot frames (none in these tests)
+struct iwx_softc;   // forward: reorder buffers are cleared per peer slot (none in these tests)
+static void awdlClearAllRxBaReorders(iwx_softc *, ItlAWDL::PeerSlot &) {}
 #define htole32 OSSwapHostToLittleInt32
 #define htole16 OSSwapHostToLittleInt16
 #define IEEE80211_ADDR_COPY(dst, src) memcpy(dst, src, 6)
@@ -86,7 +88,11 @@ static bool awdlCoexAdded, awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexAddrApp
     awdlCoexMulti, awdlCoexMultiActive, awdlCoexMovePending, awdlCoexPromiscLive,
     awdlCoexPromiscUncertain,
     awdlCoexBaFilterOff, awdlCoexRemoveRequested, awdlStopping, awdlCoexLowLatency,
-    awdlCoexAddrKnown, awdlCoexTx, awdlCoexTxHalted;
+    awdlCoexAddrKnown, awdlCoexTx, awdlCoexTxHalted, awdlUnassoc;
+static inline bool awdlCoexStateReady(const ieee80211com *ic)
+{
+    return ic->ic_state == IEEE80211_S_RUN || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
+}
 // The unicast MI status hand-off (ItlIwx.cpp): counted only; its event posting isn't part of these tests.
 static unsigned awdlUmiInFlightDoneCalls;
 static void awdlUmiInFlightDone(bool) { ++awdlUmiInFlightDoneCalls; }
@@ -235,6 +241,7 @@ public:
         events.push_back("sta-remove"); return setupCase() && suffix("failure") ? EIO : 0;
     }
     void iwx_reset_tx_ring(iwx_softc *, Ring *) { events.push_back("ring-reset"); }
+    void iwx_free_tx_ring(iwx_softc *, Ring *) { events.push_back("ring-free"); }
     int stationStep(const char *name) {
         events.push_back(name);
         const bool selected = transitionCase() && (scenario == std::string("transition-") + name ||

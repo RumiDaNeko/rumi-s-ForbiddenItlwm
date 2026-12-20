@@ -32,6 +32,9 @@ struct PeerSlot {
     // Receive Block Ack: requests waiting, sessions by TID, and our answer.
     PendingAddbaRequests requests;
     uint8_t rxTids = 0, rxTidTeardown = 0, rxIdleTids = 0;
+    // Firmware BAID of the reorder buffer bound to each receive TID (0xff = none): the firmware returns it in the
+    // ADD_STA status and iwx_rx_reorder needs it to reorder the peer's A-MPDUs by sequence number.
+    uint8_t rxTidBaid[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     uint8_t rxTidToken[8] = {};
     uint64_t rxTidLastUS[8] = {};
     uint8_t answer[kAddbaResponseLength] = {};

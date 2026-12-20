@@ -19,10 +19,11 @@ struct OSObject { virtual ~OSObject() = default; unsigned refs=1; void release()
 struct OSString : OSObject {
     std::string value="Clamshell Sleep"; bool isEqualTo(const char *s) const { return value==s; }
 };
-OSObject openLid, closedLid; OSObject *kOSBooleanFalse=&openLid;
+OSObject openLid, closedLid; OSObject *kOSBooleanFalse=&openLid, *kOSBooleanTrue=&closedLid;
 struct IOService {
-    OSString reason; OSObject *lid=&openLid; OSObject *why=&reason;
-    OSObject *copyProperty(const char *k) { auto *p=std::strcmp(k,"reason")==0?why:lid; if(p) ++p->refs; return p; }
+    OSString reason; OSString wakeType; OSObject *lid=&openLid; OSObject *why=&reason, *wt=&wakeType;
+    OSObject *copyProperty(const char *k) { auto *p=std::strcmp(k,"reason")==0?why:
+        std::strcmp(k,"Wake Type")==0?wt:lid; if(p) ++p->refs; return p; }
     static IOService *getPMRootDomain();
 } root;
 IOService *domain=&root;
@@ -93,16 +94,18 @@ int main() {
     { AirportItlwm a;a.lidWakeEnabled=false;a.sleep();a.enableAdapterWhenPowered();a.wake();
       assert((a.seq==Seq{"ack","enable"}) && a.status.empty()); }
     { AirportItlwm a;a.lidWakeEnabled=false;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); }
-    for (auto *lid : {&closedLid,(OSObject *)nullptr}) {
-        root.lid=lid;AirportItlwm a;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); }
+    { root.lid=&closedLid;AirportItlwm a;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); }
+    { root.lid=nullptr;AirportItlwm a;a.sleep();a.wake();assert((a.seq==Seq{"enable","ack"})); }
     root.lid=&closedLid;
     { AirportItlwm a;a.sleep();a.enableAdapterWhenPowered();a.wake();assert((a.seq==Seq{"ack","enable"})); }
     root.lid=&openLid;root.reason.value="Idle Sleep";
-    { AirportItlwm a;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); }
-    root.reason.value="Clamshell Sleep";root.why=nullptr;
-    { AirportItlwm a;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); }
+    { AirportItlwm a;a.sleep();a.wake();assert((a.seq==Seq{"enable","ack"})); } // Idle-wake restore too
+    root.wakeType.value="Maintenance";
+    { AirportItlwm a;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); } // lid open but Maintenance wake
+    root.wakeType.value="";root.why=nullptr;
+    { AirportItlwm a;a.sleep();a.wake();assert((a.seq==Seq{"enable","ack"})); } // no sleep reason needed
     root.why=&root.reason;domain=nullptr;
     { AirportItlwm a;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); }
-    assert(openLid.refs==1 && closedLid.refs==1 && root.reason.refs==1);
+    assert(openLid.refs==1 && closedLid.refs==1 && root.reason.refs==1 && root.wakeType.refs==1);
     std::puts("WCL lid wake: native fallback, cancellation, deadline and delivery order passed");
 }

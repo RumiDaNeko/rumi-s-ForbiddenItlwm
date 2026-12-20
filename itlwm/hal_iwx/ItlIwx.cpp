@@ -109,6 +109,7 @@
 #ifdef AIRPORT_WCL
 #include "../../ForbiddenItlwm/WCL/WCL.hpp"
 #endif
+#include "../../ForbiddenItlwm/AutoUnlockRanging.hpp"
 #include "ItlIwx.hpp"
 // The tested set, on by default from 0.7.0-alpha.2 (AWDLBuildGuard.cpp).
 extern bool itlAWDLFlag(const char *name);
@@ -462,6 +463,9 @@ static uint64_t awdlUptimeUS();
 // BSSID (whether the AWDL parser then took them shows in the data counters).
 static bool awdlAmsduRx;
 static uint32_t awdlAmsduRxAsked, awdlAmsduRxNotAsked, awdlAmsduRxAllowed, awdlAmsduRxSubframes;
+// AWDL receive Block Ack reorder buffers (sc_rxba_data bound to a peer's firmware BAID): sessions initialized,
+// frames buffered for reordering, and frames handled by the reorder engine (ITLAWDLRxReorder).
+static uint32_t awdlRxReorderSessions, awdlRxReorderBuffered, awdlRxReorderPass;
 // -itlawdlamsdutx, experimental (step A2: plumbing, no packing yet): our ADDBA requests offer A-MSDU, the peer's
 // answer bit is kept per slot, the AWDL stations' rate control is configured with the VHT baseline maximum MPDU
 // length (3895) so the firmware can enable A-MSDU per TID, its TLC A-MSDU updates are kept per slot (apart from the
@@ -5653,6 +5657,9 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
                 continue;
             if (rxba->tid != tid)
                 continue;
+            /* Station DELBA never tears down an AWDL peer's reorder buffer. */
+            if (rxba->sta_id != IWX_STATION_ID)
+                continue;
             iwx_clear_reorder_buffer(sc, rxba);
             break;
         }
@@ -7935,6 +7942,10 @@ static void awdlCoexPublish()
                  awdlAmsduRx ? "on" : "off", awdlAmsduRxAsked, awdlAmsduRxNotAsked, awdlAmsduRxAllowed,
                  awdlAmsduRxSubframes);
         root->setProperty("ITLAWDLAmsduRx", am);
+        char rr[160];
+        snprintf(rr, sizeof(rr), "sessions %u, frames handled %u, buffered %u",
+                 awdlRxReorderSessions, awdlRxReorderPass, awdlRxReorderBuffered);
+        root->setProperty("ITLAWDLRxReorder", rr);
         if (awdlAmsduTx) {
             char tx[768] = {};
             size_t n = 0;
@@ -9519,9 +9530,11 @@ void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac)
     if (!awdlCacheStationsOn || !awdlCoexAdded || !mac)
         return;
     const uint64_t now = awdlUptimeUS();
-    if (opcode == ItlAWDL::PeerCacheRequests::kOpAdd || opcode == ItlAWDL::PeerCacheRequests::kOpUpdate)
+    if (opcode == ItlAWDL::PeerCacheRequests::kOpAdd || opcode == ItlAWDL::PeerCacheRequests::kOpUpdate) {
         awdlCacheStations.cached(awdlPeers, awdlPeerSlotsUsable, mac, now);
-    else if (opcode == ItlAWDL::PeerCacheRequests::kOpDelete)
+        if (!awdlStopping)
+            task_add(systq, &awdlCoexTxTaskEntry);
+    } else if (opcode == ItlAWDL::PeerCacheRequests::kOpDelete)
         awdlCacheStations.uncached(awdlPeers, awdlPeerSlotsUsable, mac, now);
 }
 
@@ -10488,6 +10501,31 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
 #endif
 }
 
+// Releases the reorder buffer bound to one of the peer's receive TIDs, if any. The peer's BAID record is
+// forgotten either way, so a BAID the firmware hands out again can never bind a stale buffer to this peer.
+static void awdlClearRxBaReorder(struct iwx_softc *sc, ItlAWDL::PeerSlot &peer, unsigned tid)
+{
+    if (tid >= nitems(peer.rxTidBaid))
+        return;
+    const uint8_t baid = peer.rxTidBaid[tid];
+    peer.rxTidBaid[tid] = 0xff;
+    if (baid >= nitems(sc->sc_rxba_data))
+        return;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    const int s = splnet();
+    struct iwx_rxba_data *rxba = &sc->sc_rxba_data[baid];
+    if (rxba->baid == baid && rxba->sta_id == peer.station && rxba->tid == tid)
+        that->iwx_clear_reorder_buffer(sc, rxba);
+    splx(s);
+}
+
+// Every receive TID's reorder buffer (peer removal, listener teardown, firmware restart).
+static void awdlClearAllRxBaReorders(struct iwx_softc *sc, ItlAWDL::PeerSlot &peer)
+{
+    for (unsigned tid = 0; tid < nitems(peer.rxTidBaid); ++tid)
+        awdlClearRxBaReorder(sc, peer, tid);
+}
+
 // Removes the phone's station, with its sessions and its aggregation queue. Returns nonzero if the firmware
 // may still hold it; BA is then quarantined for the generation.
 int ItlIwx::
@@ -10507,6 +10545,7 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
     awdlPeer.pause.paused = false;
     awdlPeer.resumePending = false;
     awdlPeer.bulk = ItlAWDL::PeerBulkState{};
+    awdlClearAllRxBaReorders(sc, awdlPeer);
     awdlPeer.rxTids = 0;
     awdlPeer.rxTidTeardown = 0;
     awdlPeer.rxIdleTids = 0;
@@ -11120,6 +11159,7 @@ awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
                 awdlCoexBaFail(awdlPeer, gen);
                 return false;
             }
+            awdlClearRxBaReorder(sc, awdlPeer, tid);
             awdlPeer.rxTids &= uint8_t(~bit);
             awdlPeer.rxTidTeardown &= uint8_t(~bit);
             awdlPeer.rxIdleTids &= uint8_t(~bit);
@@ -11173,6 +11213,7 @@ awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
                 awdlCoexBaFail(awdlPeer, gen);
                 return false;
             }
+            awdlClearRxBaReorder(sc, awdlPeer, request.tid);
             awdlPeer.rxTids &= uint8_t(~tidBit);
         }
         if (!(awdlPeer.rxTids & tidBit)) {
@@ -11206,6 +11247,32 @@ awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uin
                 !(status & IWX_ADD_STA_BAID_VALID_MASK)) {
                 awdlCoexBaFail(awdlPeer, gen);
                 return false;
+            }
+            // The firmware de-aggregates the peer's A-MPDUs under this BAID; bind a reorder buffer to it so
+            // retransmitted MPDUs reach the stack in 802.11 sequence order (iPhone -> Mac A-MPDU reorder fix).
+            {
+                const uint8_t baid = (status & IWX_ADD_STA_BAID_MASK) >> IWX_ADD_STA_BAID_SHIFT;
+                if (baid != IWX_RX_REORDER_DATA_INVALID_BAID && baid < nitems(sc->sc_rxba_data)) {
+                    const int s = splnet();
+                    struct iwx_rxba_data *rxba = &sc->sc_rxba_data[baid];
+                    if (rxba->baid == IWX_RX_REORDER_DATA_INVALID_BAID) {
+                        // Never overwrite an active station BAID; this slot was checked free above.
+                        const uint16_t winsize = (request.window == 0 || request.window > IEEE80211_BA_MAX_WINSZ)
+                            ? IEEE80211_BA_MAX_WINSZ : request.window;
+                        rxba->sta_id = awdlPeer.station;
+                        rxba->tid = request.tid;
+                        rxba->baid = baid;
+                        rxba->timeout = 0;
+                        rxba->sc = sc;
+                        if (!timeout_initialized(&rxba->reorder_buf.reorder_timer))
+                            timeout_set(&rxba->reorder_buf.reorder_timer,
+                                        iwx_reorder_timer_expired, &rxba->reorder_buf);
+                        iwx_init_reorder_buffer(&rxba->reorder_buf, request.ssn, winsize);
+                        awdlPeer.rxTidBaid[request.tid] = baid;
+                        ++awdlRxReorderSessions;
+                    }
+                    splx(s);
+                }
             }
             awdlPeer.rxTids |= tidBit;
             awdlPeer.rxTidToken[request.tid] = request.token;
@@ -11641,6 +11708,7 @@ awdlCoexBaHandle(struct iwx_softc *sc)
             awdlPeer.macCached = false;
             awdlPeer.uncachedUS = 0;
             awdlPeer.accepted = false;
+            awdlClearAllRxBaReorders(sc, awdlPeer);
             awdlPeer.rxTids = 0;
             awdlPeer.rxTidTeardown = 0;
             awdlPeer.rxIdleTids = 0;
@@ -11759,7 +11827,6 @@ awdlCoexBaHandle(struct iwx_softc *sc)
                     return;
                 }
                 ++awdlCacheStations.stationAdds;
-                return;
             }
         }
     }
@@ -13489,11 +13556,15 @@ iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
         return 0;
 
     rxba = &sc->sc_rxba_data[baid];
-    // Only a live infrastructure agreement on this BAID: never one that was cleared (its BAID may be reused).
+    // Only a live agreement on this BAID: the infrastructure station's or an AWDL peer's (never a cleared one,
+    // whose BAID may be reused). isAwdl marks the peer path, which skips every station-only behaviour below.
     if (rxba->reorder_buf.buf_size == 0 || rxba->reorder_buf.removed || rxba->baid != baid ||
-        tid != rxba->tid || rxba->sta_id != IWX_STATION_ID)
+        tid != rxba->tid || rxba->sta_id == IWX_RX_REORDER_DATA_INVALID_BAID)
         return 0;
-    
+    const bool isAwdl = rxba->sta_id != IWX_STATION_ID;
+    if (isAwdl)
+        ++awdlRxReorderPass;
+
     if (rxba->timeout != 0)
         getmicrouptime(&rxba->last_rx);
 
@@ -13535,7 +13606,10 @@ iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
         iwx_release_frames(sc, ni, rxba, buffer, min_sn, ml);
     }
 
-    if (iwx_oldsn_workaround(sc, ni, tid, buffer, reorder_data,
+    /* The oldsn workaround sends DELBA through net80211 to the infrastructure
+     * AP; an AWDL peer's agreement is managed by the AWDL BA engine instead. */
+    if (!isAwdl &&
+        iwx_oldsn_workaround(sc, ni, tid, buffer, reorder_data,
         device_timestamp)) {
          /* BA session will be torn down. */
         ic->ic_stats.is_ht_rx_ba_window_jump++;
@@ -13593,8 +13667,11 @@ iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
             goto drop;
         }
     } else {
-        /* This data is the same for all A-MSDU subframes. */
+        /* This data is the same for all A-MSDU subframes. The real descriptor
+         * status must travel with the frame: iwx_release_frames passes it to
+         * iwx_rx_frame, which needs it for decrypt checks. */
         entries[index].chanidx = chanidx;
+        entries[index].rx_pkt_status = le16toh(desc->status);
         entries[index].is_shortpre = is_shortpre;
         entries[index].rate_n_flags = rate_n_flags;
         entries[index].device_timestamp = device_timestamp;
@@ -13604,6 +13681,8 @@ iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
     /* put in reorder buffer */
     ml_enqueue(&entries[index].frames, m);
     buffer->num_stored++;
+    if (isAwdl)
+        ++awdlRxReorderBuffered;
     getmicrouptime(&entries[index].reorder_time);
 
     if (is_amsdu) {
@@ -20693,9 +20772,11 @@ awdlSchedSpSend(struct iwx_softc *sc, uint32_t durationTU)
         return ECANCELED;
     if (err) {
         awdlSchedSpLastErr = err;
-        awdlSchedSpOff = true;
         awdlSchedSpAwaitStart = false;
-        awdlSchedSpState = "stopped: send error";
+        if (err != ENOSPC && err != EAGAIN) {
+            awdlSchedSpOff = true;
+            awdlSchedSpState = "stopped: send error";
+        }
     }
     awdlSchedSpPublish();
     return err;
@@ -22520,6 +22601,7 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             awdlPeer.uncachedUS = 0;
             awdlPeer.accepted = false;
             awdlPeer.requests.clear();
+            awdlClearAllRxBaReorders(sc, awdlPeer);
             awdlPeer.rxTids = 0;
             awdlPeer.answerLength = 0;
             awdlPeer.txState = kCoexBaTxOff;
@@ -25913,7 +25995,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 
                 break;
             }
-                
+
+
             default:
                 handled = 0;
                 XYLog("%s: unhandled firmware response 0x%x/0x%x "
@@ -27854,8 +27937,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             // interrupt coalescing (iface92). These were parsed only inside the -itlawdlrx block.
             awdlServiceMerge = itlAWDLFlag("-itlawdlsvcmerge");
             awdlAwSync = itlAWDLFlag("-itlawdlawsync");
-            // The tested set's itlawdlintcoal=4 is the default; a value that is set still wins.
-            int coexCoalescing = itlAWDLDefaults() ? 4 : -1;
+            // Native low-latency default itlawdlintcoal=2; an explicit boot-arg still wins.
+            int coexCoalescing = itlAWDLDefaults() ? 2 : -1;
             PE_parse_boot_argn("itlawdlintcoal", &coexCoalescing, sizeof(coexCoalescing));
             if (coexCoalescing >= IWX_HOST_INT_TIMEOUT_MIN && coexCoalescing <= IWX_HOST_INT_TIMEOUT_MAX)
                 awdlIntCoalescing = uint8_t(coexCoalescing);
@@ -27874,8 +27957,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlFwCrashRec = itlResFlag("-itlfwcrashrec", kItlResDiag);
         itlRxDiag = itlResFlag("-itlrxdiag", 0);
         awdlAirtime = itlResFlag("-itlawdlairtime", kItlResDiag);
-        awdlAmsduRx = PE_parse_boot_argn("-itlawdlamsdurx", &dummy, sizeof(dummy));
-        awdlAmsduTx = PE_parse_boot_argn("-itlawdlamsdutx", &dummy, sizeof(dummy));
+        awdlAmsduRx = itlAWDLDefaults()
+            ? !PE_parse_boot_argn("-itlawdlnoamsdurx", &dummy, sizeof(dummy))
+            : PE_parse_boot_argn("-itlawdlamsdurx", &dummy, sizeof(dummy));
+        awdlAmsduTx = itlAWDLDefaults()
+            ? !PE_parse_boot_argn("-itlawdlnoamsdutx", &dummy, sizeof(dummy))
+            : PE_parse_boot_argn("-itlawdlamsdutx", &dummy, sizeof(dummy));
         // Part of itlawdlsched=1 (#26, #101: the user can't tell when the router's width or channel puts the
         // listener in an overlap). -itlschedoldoverlap keeps the old 20 MHz / skip rules, for comparison.
         {
