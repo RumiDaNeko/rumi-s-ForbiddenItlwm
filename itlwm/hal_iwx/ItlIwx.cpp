@@ -27258,8 +27258,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             // interrupt coalescing (iface92). These were parsed only inside the -itlawdlrx block.
             awdlServiceMerge = itlAWDLFlag("-itlawdlsvcmerge");
             awdlAwSync = itlAWDLFlag("-itlawdlawsync");
-            // The tested set's itlawdlintcoal=4 is the default; a value that is set still wins.
-            int coexCoalescing = itlAWDLDefaults() ? 4 : -1;
+            // Native low-latency default itlawdlintcoal=2; an explicit boot-arg still wins.
+            int coexCoalescing = itlAWDLDefaults() ? 2 : -1;
             PE_parse_boot_argn("itlawdlintcoal", &coexCoalescing, sizeof(coexCoalescing));
             if (coexCoalescing >= IWX_HOST_INT_TIMEOUT_MIN && coexCoalescing <= IWX_HOST_INT_TIMEOUT_MAX)
                 awdlIntCoalescing = uint8_t(coexCoalescing);
@@ -27277,8 +27277,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlFwCrashRec = itlResFlag("-itlfwcrashrec", kItlResDiag);
         itlRxDiag = itlResFlag("-itlrxdiag", 0);
         awdlAirtime = itlResFlag("-itlawdlairtime", kItlResDiag);
-        awdlAmsduRx = PE_parse_boot_argn("-itlawdlamsdurx", &dummy, sizeof(dummy));
-        awdlAmsduTx = PE_parse_boot_argn("-itlawdlamsdutx", &dummy, sizeof(dummy));
+        awdlAmsduRx = itlAWDLDefaults()
+            ? !PE_parse_boot_argn("-itlawdlnoamsdurx", &dummy, sizeof(dummy))
+            : PE_parse_boot_argn("-itlawdlamsdurx", &dummy, sizeof(dummy));
+        awdlAmsduTx = itlAWDLDefaults()
+            ? !PE_parse_boot_argn("-itlawdlnoamsdutx", &dummy, sizeof(dummy))
+            : PE_parse_boot_argn("-itlawdlamsdutx", &dummy, sizeof(dummy));
         // Part of itlawdlsched=1 (#26, #101: the user can't tell when the router's width or channel puts the
         // listener in an overlap). -itlschedoldoverlap keeps the old 20 MHz / skip rules, for comparison.
         {

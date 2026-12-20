@@ -945,14 +945,14 @@ PluginConfiguration ADDPR(config) {
     KernelVersion::Tahoe,
 #endif
     []() {
-        // Off unless asked for, so this kext can sit in the EFI doing nothing.
-        if (!checkKernelArgument("-btleadv"))
+        // Enabled natively by default (opt-out with -btleadvoff).
+        if (checkKernelArgument("-btleadvoff"))
             return;
         // Advertising alone, to compare with both.
         patchScanning = !checkKernelArgument("-btlenoscan");
-        patchDuplicateFilter = checkKernelArgument("-btleadvnodupfilter");
-        patchLocalKeys = checkKernelArgument("-btleadvlocalkeys");
-        patchIrkList = checkKernelArgument("-btleadvirklist");
+        patchDuplicateFilter = !checkKernelArgument("-btleadvdupfilter");
+        patchLocalKeys = !checkKernelArgument("-btleadvnolocalkeys");
+        patchIrkList = !checkKernelArgument("-btleadvnoirklist");
         {
             uint32_t sched = 0;
             advLogOn = checkKernelArgument("-btleadvlog") ||
